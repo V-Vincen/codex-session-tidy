@@ -446,34 +446,56 @@ class Launch(unittest.TestCase):
 
 class IsolatedMigration(unittest.TestCase):
     def test_acceptance_pass_and_unstable_or_unknown_data(self):
-        for audit_status, error, expected in (
-                ('已完成', None, '通过'), ('阻塞', None, '未通过'),
-                ('已完成', core.Blocked('未知结构'), '未通过')):
-            with self.subTest(status=audit_status, error=error), tempfile.TemporaryDirectory() as td:
+        for audit_status, preflight, expected in (
+                ('已完成', '通过', '通过'), ('阻塞', '通过', '未通过'),
+                ('已完成', '存在待处理差异', '未通过')):
+            with self.subTest(status=audit_status, preflight=preflight), tempfile.TemporaryDirectory() as td:
                 report = {'status': audit_status}
-                with patch.object(core, 'audit', return_value=report), \
-                        patch.object(auto, 'prepare_stage', return_value={'changes': []}), \
-                        patch.object(auto, 'inspect', return_value=(report, False), side_effect=error):
+                run = Path(td)
+                core.save(run / 'execution-evidence.json', {
+                    'stages': {'migration': '通过', 'cleanup': '通过', 'body': '通过'},
+                    'cleanup': {}, 'preflight': preflight})
+                with patch.object(core, 'audit', return_value=report):
                     evidence = auto.acceptance_evidence({'home': td, 'base': td}, Path(td))
                 self.assertEqual(evidence['data_check'], expected)
                 self.assertEqual(evidence['app_verification'], '待完成')
 
-    def test_acceptance_collects_all_stages_without_applying_any_plan(self):
+    def test_acceptance_reuses_stage_evidence_without_repeating_full_scans(self):
         with tempfile.TemporaryDirectory() as td:
             report = {'status': '已完成', 'threads': [{'archived': 1}], 'projects': [], 'roots': []}
-            stages = [{'changes': [{'id': 'one'}]}, core.Blocked('归属有歧义'), {'changes': []}]
+            run = Path(td)
+            core.save(run / 'execution-evidence.json', {
+                'stages': {'migration': '通过', 'cleanup': '通过', 'body': '通过'},
+                'cleanup': {}, 'preflight': '通过'})
             with patch.object(core, 'audit', return_value=report), \
-                    patch.object(auto, 'prepare_stage', side_effect=stages) as prepare, \
-                    patch.object(auto, 'inspect', return_value=(report, True)), \
-                    patch.object(auto.migration, 'execute') as execute:
+                    patch.object(auto, 'prepare_stage', side_effect=AssertionError('不可重复扫描')), \
+                    patch.object(auto, 'inspect', side_effect=AssertionError('不可重复扫描')):
                 result = auto.acceptance_evidence({'home': td, 'base': td}, Path(td))
-            self.assertEqual(prepare.call_count, 3)
-            execute.assert_not_called()
-            self.assertEqual(result['data_check'], '未通过')
+            self.assertEqual(result['data_check'], '通过')
             self.assertEqual(result['counts']['archived'], 1)
-            self.assertIn('归属有歧义', result['stages']['cleanup'])
+            self.assertEqual(result['stages']['cleanup'], '通过')
             checksum = result.pop('evidence_sha256')
             self.assertEqual(checksum, core.digest(result))
+
+    def test_acceptance_keeps_confirmed_work_and_reports_protected_items(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td)
+            report = {'status': '已完成', 'threads': [], 'projects': [{'id': 'project', 'name': 'empty'}], 'roots': []}
+            run = Path(td)
+            core.save(run / 'execution-evidence.json', {
+                'stages': {'migration': '通过', 'cleanup': '通过', 'body': '通过'},
+                'cleanup': {'blocked_by_scope': {
+                    'projects': {'project': ['.codex-global-state.sqlite:settings.value']},
+                    'history': {}}}, 'preflight': '通过'})
+            with patch.object(core, 'audit', return_value=report):
+                evidence = auto.acceptance_evidence({'home': td, 'base': td}, run)
+            self.assertEqual(evidence['data_check'], '通过')
+            self.assertEqual(evidence['unresolved'], [{
+                'type': '项目登记', 'id': 'project', 'reason': '本机项目映射仍引用该项目，先保留待核',
+                'sources': ['.codex-global-state.sqlite:settings.value'], 'name': 'empty'}])
+            auto.update(run, 'report_pending', data_verification='通过', plans=[])
+            final = auto.final_report(run)
+            self.assertEqual(final['unresolved'], evidence['unresolved'])
 
     def test_auto_stage_reuses_real_migration_and_preserves_archive(self):
         # 复用原隔离数据库，真实调用迁移执行器；仅替换后续不匹配该简化结构的阶段。

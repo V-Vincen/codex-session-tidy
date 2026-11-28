@@ -298,31 +298,29 @@ class AppServer:
 
 
 def acceptance_evidence(request, run):
-    """只读重新检查各阶段；某阶段有歧义仍收集其他阶段，完整记录后再汇总。"""
-    home, base = Path(request['home']), Path(request['base'])
+    """结合各阶段执行记录与最终只读审计生成验收证据。"""
+    home = Path(request['home'])
+    execution = core.load(run / 'execution-evidence.json')
     report = core.audit(home)
     core.save(run / 'acceptance-audit.json', report)
-    stages, findings = {}, {}
-    for stage in ('migration', 'cleanup', 'body'):
-        try:
-            plan = prepare_stage(home, base, stage)
-            stages[stage] = '存在待处理差异' if plan_needed(plan) else '通过'
-            findings[stage] = {key: plan.get(key, []) for key in ('changes', 'root_removals')}
-            if stage == 'cleanup':
-                findings[stage]['cleanup'] = plan.get('cleanup', {})
-        except RunTimeout:
-            raise
-        except Exception as exc:
-            stages[stage] = '阻塞：' + safe_error(exc)
-    # inspect 复用现有索引、配置及正文保护，不能把正常重复索引当成失败。
-    try:
-        _, needed = inspect(home, base)
-        preflight = '存在待处理差异' if needed else '通过'
-    except RunTimeout:
-        raise
-    except Exception as exc:
-        preflight = '阻塞：' + safe_error(exc)
-    core.save(run / 'acceptance-findings.json', findings)
+    stages = execution.get('stages', {})
+    preflight = execution.get('preflight', '未执行')
+    project_names = {p['id']: p.get('name') for p in report.get('projects', [])}
+    unresolved = []
+    cleanup_findings = execution.get('cleanup', {})
+    blocked = cleanup_findings.get('blocked_by_scope', {})
+    for scope, label in (('projects', '项目登记'), ('history', '历史明细')):
+        for object_id, sources in blocked.get(scope, {}).items():
+            mapping_reference = any('app-server-project-id-by-legacy-project-id-by-host' in source
+                                    or '.codex-global-state.sqlite:settings.value' in source
+                                    for source in sources)
+            reason = ('本机项目映射仍引用该项目，先保留待核' if scope == 'projects' and mapping_reference else
+                      '存在有效结构化关联，先保留待核')
+            item = {'type': '项目登记' if scope == 'projects' else label,
+                    'id': object_id, 'reason': reason, 'sources': sources}
+            if scope == 'projects' and project_names.get(object_id):
+                item['name'] = project_names[object_id]
+            unresolved.append(item)
     evidence = {'run_id': run.name, 'quality': 'B',
                 'scope': '本机脚本只读复核；不包含 App 界面及继续会话实际目录',
                 'counts': {'threads': len(report.get('threads', [])),
@@ -332,6 +330,7 @@ def acceptance_evidence(request, run):
                 'audit_status': report['status'], 'stages': stages, 'preflight': preflight,
                 'data_check': '通过' if report['status'] == '已完成' and
                 preflight == '通过' and all(x == '通过' for x in stages.values()) else '未通过',
+                'unresolved': unresolved,
                 'app_verification': '待完成'}
     evidence['evidence_sha256'] = core.digest(evidence)
     core.save(run / 'acceptance-evidence.json', evidence)
@@ -357,6 +356,7 @@ def final_report(run):
         core.require(evidence['data_check'] == state.get('data_verification'),
                      '验收报告与任务数据结论不一致，不能输出成功结果')
         report['data_report'] = evidence
+        report['unresolved'] = evidence.get('unresolved', [])
     else:
         core.require(state.get('data_verification') != '通过', '缺少验收报告，不能输出成功结果')
     report['changes'] = []
@@ -393,6 +393,7 @@ def publish_report(request, run, report):
                   '直接用简洁中文向用户输出最终结果，包含任务时间戳、数据结论、实际修改和异常原因（如有）。'
                   '只有报告 acceptance 为通过（理论验收）才说明“已完成，理论验收通过”；'
                   '否则如实说明阻塞原因及下一步，不得把消息输出成功当成验收成功。'
+                  '如果报告有 unresolved，必须在结论中列出保留待核项及原因，不能说它们已经清理。'
                   '末尾附一句“请自行确认侧栏、历史内容、继续会话工作目录和归档状态。”'
                   '这只是用户自行确认提醒，成功任务就此结束，不等待用户回复。'
                   '不要回复 JSON 或固定测试标记。\n报告：' + json.dumps(report, ensure_ascii=False))
@@ -428,18 +429,25 @@ def publish_report(request, run, report):
 
 
 def execute_stages(request, run):
+    execution = {'stages': {}, 'cleanup': {}, 'preflight': '未执行'}
+    core.save(run / 'execution-evidence.json', execution)
     for stage in ('migration', 'cleanup', 'body'):
         update(run, 'prepare_' + stage)
         core.offline()
         p = prepare_stage(Path(request['home']), Path(request['base']), stage)
-        if not plan_needed(p):
-            continue
-        path = migration.store_plan(p)
-        state = core.load(run / 'auto-status.json')
-        update(run, 'apply_' + stage, plans=state.get('plans', []) + [p['id']])
-        migration.execute(p, path.parent, Path.home() / '.codex/backups', timeout=0)
-        migration.validate(p)
+        if stage == 'cleanup':
+            execution['cleanup'] = p.get('cleanup', {})
+        if plan_needed(p):
+            path = migration.store_plan(p)
+            state = core.load(run / 'auto-status.json')
+            update(run, 'apply_' + stage, plans=state.get('plans', []) + [p['id']])
+            migration.execute(p, path.parent, Path.home() / '.codex/backups', timeout=0)
+            migration.validate(p)
+        execution['stages'][stage] = '通过'
+        core.save(run / 'execution-evidence.json', execution)
     _, needed = inspect(Path(request['home']), Path(request['base']))
+    execution['preflight'] = '存在待处理差异' if needed else '通过'
+    core.save(run / 'execution-evidence.json', execution)
     core.require(not needed, '执行后仍有规则内差异，停止并交由助手检查')
     update(run, 'data_verified', data_verification='通过')
 

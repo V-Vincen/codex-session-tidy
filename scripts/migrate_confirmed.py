@@ -179,6 +179,8 @@ def build(home, base, prune_roots=False):
         before = {k: t.get(k) for k in FIELDS}
         after = {**before, 'cwd': target_cwd, 'project_id': mapping[legacy]}
         body = Path(t['rollout_path'])
+        if not body.exists():
+            body = Path(str(body) + '.zst')
         core.require(body.is_absolute() and not body.is_symlink() and body.is_file()
                      and any(body.resolve().is_relative_to((home / folder).resolve())
                              for folder in ('sessions', 'archived_sessions')), '待改会话正文不在支持的普通文件范围内')

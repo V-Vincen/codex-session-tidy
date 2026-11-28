@@ -97,6 +97,36 @@ class MigrationWorkflow(unittest.TestCase):
         self.execute()
         self.assertEqual(next(t['title'] for t in core.snapshot(self.home)['threads'] if t['id'] == 'm'), '新标题')
 
+    def test_migration_uses_compressed_body_when_plain_path_is_missing(self):
+        plain = self.home / 'sessions/f.jsonl'
+        from compression import zstd
+        compressed = Path(str(plain) + '.zst')
+        compressed.write_bytes(zstd.compress(plain.read_bytes()))
+        plain.unlink()
+        history = self.home / 'thread_history_1.sqlite'
+        with closing(sqlite3.connect(history)) as db, db:
+            db.executescript('CREATE TABLE thread_turns(thread_id TEXT,rollout_byte_offset INTEGER,rollout_end_byte_offset INTEGER);'
+                             'CREATE TABLE thread_history_projection_state(thread_id TEXT,next_rollout_byte_offset INTEGER);')
+        with core.connect(history) as db:
+            history_digest = migration.history_schema(db)
+        state_digest = core.digest(core.snapshot(self.home)['schema'])
+        self.patch.stop()
+        def load(path):
+            if str(path).endswith('supported-schemas.json'):
+                return {'state_fixture': state_digest, 'history_fixture': history_digest}
+            return self.real_load(path)
+        self.patch = patch.object(core, 'load', side_effect=load)
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.p = migration.build(self.home, self.base)
+        change = next(c for c in self.p['changes'] if c['id'] == 'f')
+        self.assertEqual(change['body'], str(compressed))
+        self.execute()
+        first, _ = migration.body_parts(compressed)
+        self.assertEqual(first['payload']['cwd'], str(self.base / 'my_skill/fullstack-quality-kit'))
+        thread = next(t for t in core.snapshot(self.home)['threads'] if t['id'] == 'f')
+        self.assertEqual(thread['rollout_path'], str(plain))
+
     def test_cwd_change_blocks(self):
         with core.connect(self.db, True) as db, db:
             db.execute("UPDATE threads SET cwd=? WHERE id='m'", (str(self.base),))

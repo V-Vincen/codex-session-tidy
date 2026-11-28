@@ -193,6 +193,42 @@ class ConfirmedCleanup(unittest.TestCase):
         self.assertFalse(p['cleanup']['projects']['projects'])
         self.assertIn('old', p['cleanup']['blocked'])
 
+    def test_project_id_collision_does_not_protect_orphan_history(self):
+        with core.connect(self.home / 'state_5.sqlite', True) as db, db:
+            db.execute('INSERT INTO projects VALUES (?,?)', ('orphan', '有效项目'))
+            db.execute('INSERT INTO project_roots VALUES (?,?,?)',
+                       ('orphan', 0, str(self.base / 'temp')))
+        g = core.load(self.home / migration.GLOBAL)
+        g['local-projects']['COLLISION'] = {'name': '有效项目',
+                                            'rootPaths': [str(self.base / 'temp')]}
+        g['app-server-project-id-by-legacy-project-id-by-host']['local']['COLLISION'] = 'orphan'
+        core.save(self.home / migration.GLOBAL, g)
+        with closing(sqlite3.connect(self.home / '.codex-global-state.sqlite')) as db, db:
+            db.execute('CREATE TABLE settings(scope TEXT,key TEXT,value TEXT)')
+            db.execute('INSERT INTO settings VALUES (?,?,?)',
+                       ('global', cleanup.PROJECT_MAPPING_KEY,
+                        json.dumps({'local': {'COLLISION': 'orphan'}})))
+
+        p, run = self.plan()
+        self.assertIn('orphan', p['cleanup']['history_ids'])
+        self.assertNotIn('orphan', p['cleanup']['blocked_by_scope']['history'])
+        self.assertNotIn('orphan', [row['id'] for row in p['cleanup']['projects']['projects']])
+        result = self.execute(p, run)
+        self.assertEqual(result['history_rows_removed'], 3)
+        with core.connect(self.home / 'state_5.sqlite') as db:
+            self.assertIsNotNone(db.execute('SELECT id FROM projects WHERE id=?', ('orphan',)).fetchone())
+        with core.connect(self.home / 'thread_history_1.sqlite') as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM thread_turns WHERE thread_id=?',
+                                        ('orphan',)).fetchone()[0], 0)
+
+    def test_project_typed_reference_protects_only_project_candidate(self):
+        with closing(sqlite3.connect(self.home / 'queue_1.sqlite')) as db, db:
+            db.execute('CREATE TABLE project_links(project_id TEXT)')
+            db.execute('INSERT INTO project_links VALUES (?)', ('orphan',))
+        _, blocked, _ = cleanup.reference_check(self.home, {'orphan'}, {'orphan'})
+        self.assertIn('orphan', blocked['projects'])
+        self.assertNotIn('orphan', blocked['history'])
+
     def test_diagnostic_logs_do_not_keep_deleted_history_alive(self):
         with closing(sqlite3.connect(self.home / 'logs_2.sqlite')) as db, db:
             db.execute('CREATE TABLE logs(ts INTEGER,level TEXT,target TEXT,feedback_log_body TEXT,thread_id TEXT)')

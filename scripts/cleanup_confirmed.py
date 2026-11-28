@@ -12,6 +12,7 @@ import session_tidy as core
 
 KIND = 'confirmed-cleanup-v1'
 HISTORY_TABLES = ('thread_turns', 'thread_items', 'thread_history_projection_state', 'thread_realtime_items')
+PROJECT_MAPPING_KEY = 'app-server-project-id-by-legacy-project-id-by-host'
 # 这些字段保存聊天或执行经过，其文字不是当前引用。其他结构化字段保守核对。
 TEXT_FIELDS = {'text', 'input', 'output', 'content', 'message', 'command', 'commands',
                'aggregatedOutput', 'aggregated_output', 'guardian_history', 'commandActions',
@@ -65,6 +66,17 @@ def history_rows(db, ids):
     return result
 
 
+def reference_scope(path, table, row, column):
+    if (path.name == '.codex-global-state.sqlite' and table == 'settings' and
+            'key' in row.keys() and row['key'] == PROJECT_MAPPING_KEY):
+        return 'project'
+    if column == 'project_id' or (table == 'projects' and column == 'id'):
+        return 'project'
+    if column in ('thread_id', 'parent_thread_id', 'child_thread_id', 'attached_thread_parent_id'):
+        return 'history'
+    return 'both'
+
+
 def body_inventory(home, candidates):
     """解码全部正文，检查首条身份及后续结构关联；只保存摘要与引用，不保存消息。"""
     evidence, linked = [], set()
@@ -96,7 +108,14 @@ def body_inventory(home, candidates):
 def reference_check(home, project_ids, history_ids):
     """覆盖全部本地数据库与顶层配置，排除待删对象自身及纯历史文字。"""
     candidates = set(project_ids) | set(history_ids)
-    blocked = {}
+    blocked = {'projects': {}, 'history': {}}
+
+    def record(target, source, scope):
+        if scope in ('both', 'project') and target in project_ids:
+            blocked['projects'].setdefault(target, set()).add(source)
+        if scope in ('both', 'history') and target in history_ids:
+            blocked['history'].setdefault(target, set()).add(source)
+
     for path in sorted(home.glob('*.sqlite')):
         core.require(not path.is_symlink(), '数据库为软链接，停止残留清理')
         with core.connect(path) as db:
@@ -126,7 +145,8 @@ def reference_check(home, project_ids, history_ids):
                             if col == identity or col in TEXT_FIELDS:
                                 continue
                             if target in refs(row[col], {target}):
-                                blocked.setdefault(target, set()).add(path.name + ':' + table + '.' + col)
+                                record(target, path.name + ':' + table + '.' + col,
+                                       reference_scope(path, table, row, col))
     for pattern in ('*.json', '*.jsonl', '*.toml'):
         for path in sorted(home.glob(pattern)):
             core.require(not path.is_symlink(), '顶层配置为软链接，停止残留清理')
@@ -137,12 +157,26 @@ def reference_check(home, project_ids, history_ids):
                 data = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
             else:
                 data = core.load(path)
-            for target in refs(data, candidates):
-                blocked.setdefault(target, set()).add(path.name)
+            mapping = data.get(PROJECT_MAPPING_KEY) if isinstance(data, dict) else None
+            if mapping is not None:
+                remainder = {key: value for key, value in data.items() if key != PROJECT_MAPPING_KEY}
+                for target in refs(remainder, candidates):
+                    record(target, path.name, 'both')
+                for target in refs(mapping, project_ids):
+                    record(target, path.name, 'project')
+            else:
+                for target in refs(data, candidates):
+                    record(target, path.name, 'both')
     inventory = body_inventory(home, candidates)
     for target in inventory['linked']:
-        blocked.setdefault(target, set()).add('正文身份或结构关联')
-    return {i: sorted(locations) for i, locations in blocked.items()}, inventory
+        record(target, '正文身份或结构关联', 'both')
+    combined = {}
+    for scope in blocked.values():
+        for target, locations in scope.items():
+            combined.setdefault(target, set()).update(locations)
+    return ({i: sorted(locations) for i, locations in combined.items()},
+            {scope: {i: sorted(locations) for i, locations in values.items()}
+             for scope, values in blocked.items()}, inventory)
 
 
 def project_rows(db, ids):
@@ -177,11 +211,11 @@ def discover(home, base):
         for table in HISTORY_TABLES:
             orphan_ids.update(r[0] for r in db.execute('SELECT DISTINCT thread_id FROM ' + table))
         orphan_ids -= valid_ids
-    blocked, inventory = reference_check(home, {r['id'] for r in empty}, orphan_ids)
+    blocked, blocked_by_scope, inventory = reference_check(home, {r['id'] for r in empty}, orphan_ids)
     core.require(valid_ids <= {r['id'] for r in inventory['files']},
                  '有有效会话尚未找到身份一致的普通或压缩正文，停止残留清理')
-    empty = [r for r in empty if r['id'] not in blocked]
-    orphan_ids -= set(blocked)
+    empty = [r for r in empty if r['id'] not in blocked_by_scope['projects']]
+    orphan_ids -= set(blocked_by_scope['history'])
     roots, sidebar, hints = [], [], []
     db_projects = {r['id'] for r in state['projects']}
     primary_by_legacy = migration.project_primary_paths(state, g)
@@ -218,7 +252,8 @@ def discover(home, base):
     with core.connect(home / 'thread_history_1.sqlite') as db:
         history = history_rows(db, orphan_ids)
     return {'projects': projects, 'history_ids': sorted(orphan_ids), 'history_rows': history,
-            'history_schema': hs, 'root_removals': roots, 'sidebar': sidebar, 'hints': hints, 'blocked': blocked,
+            'history_schema': hs, 'root_removals': roots, 'sidebar': sidebar, 'hints': hints,
+            'blocked': blocked, 'blocked_by_scope': blocked_by_scope,
             'inventory': inventory, 'guard': migration.guard(state, g)}
 
 
